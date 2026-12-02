@@ -1,0 +1,6 @@
+# Runtime dependencies; install requirements-dev.txt to run tests.
+fastapi==0.165.0
+pydantic==2.14.4
+pydantic-settings==2.16.3
+neo4j==5.28.8
+uvicorn==0.55.0
