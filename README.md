@@ -1,212 +1,196 @@
-# MemoryMesh — Phase 1
+# MemoryMesh
 
-For the conflict preview and Windows demo, see [the Phase 2 workflow](PHASE2.md).
-For saved disputes and their source evidence, see [the Phase 3 workflow](PHASE3.md).
+**Conflict-aware memory for AI agents.** Store claims with their sources, context,
+and dates, then inspect disagreements without losing the evidence behind either claim.
 
-A local, structured memory store with source provenance and explicit validity
-dates. FastAPI validates input with Pydantic and persists claims in Neo4j.
+[Quick start](#quick-start) · [Architecture](#architecture) · [Demo](#try-the-demo) · [API](#api-reference) · [Tests](#development-and-tests)
 
-This phase accepts structured facts. Every POST appends a claim; conflicting and
-duplicate facts can coexist. It does not extract facts from prose, decide which
-claim is true, replace memories, generate embeddings, or run an LLM. There is no
-frontend in Phase 1. See `VERIFICATION.md` for checks performed in this workspace.
+## The problem
 
-## Architecture
+An agent's memory can contain old facts, facts that apply to different environments,
+and reports that genuinely disagree. A search for “What Python version does Server A
+use?” might return both 3.10 and 3.12. The agent needs to know **when each claim
+applies, where it applies, and who reported it** before it can use either answer.
 
-```text
-FastAPI routes -> MemoryService -> MemoryRepository -> Neo4j
-                       |
-                 Pydantic schemas
+| Situation | How MemoryMesh handles it |
+| --- | --- |
+| Python 3.10 was valid until the migration, and 3.12 became valid on the migration date. | Keeps both claims and uses their validity dates to distinguish the periods. |
+| Production uses 3.12 and development uses 3.10. | Keeps both versions under their respective contexts. |
+| Two sources report different production versions for overlapping dates. | Explains the disagreement and lets you save a dispute that links both claims and their evidence. |
+| A report omits its context. | Preserves the missing context and flags the comparison for review when it cannot rule out a disagreement. |
 
-(Entity)-[:HAS_CLAIM]->(Claim)-[:SUPPORTED_BY]->(Source)
-```
+**Current status:** Phase 3. The backend supports structured claim ingestion,
+historical filtering, conflict previews, and saved disputes. The roadmap includes
+dispute resolution, temporal supersession, natural-language ingestion, semantic search,
+dependency tracking, and a dashboard.
 
-```text
-backend/
-  main.py                 Application factory and database lifecycle
-  config.py               Validated environment settings
-  api/routes.py           Ingestion, retrieval, and health endpoints
-  models/memory.py        Claim, source, and query schemas
-  services/memory.py      Claim IDs and server recording timestamps
-  database/repository.py  Repository interface
-  database/neo4j.py       Atomic transactions and parameterized Cypher
-  core/errors.py          Storage and provenance conflict errors
-  tests/                  Schema, HTTP, and real-database tests
-```
+## Quick start
 
-FastAPI provides documented HTTP endpoints; Pydantic validates temporal and source
-fields; Neo4j stores the entity/claim/evidence relationships. Compose supplies a
-repeatable local database and backend. Synchronous route functions run blocking
-database calls in FastAPI's worker threads. Startup creates uniqueness constraints
-and a lookup index; failed database initialization prevents API startup. The
-driver is closed when the application shuts down.
-
-## Start with Docker Desktop (Windows PowerShell)
-
-Install Docker Desktop with Linux containers and Docker Compose. Open PowerShell
-in this project folder. All commands below run from the folder containing this
-README. No Node.js, OpenAI key, or frontend setup is needed.
+You need **Git, Docker, and Docker Compose**. On Windows, start Docker Desktop
+with Linux containers enabled. The Docker setup includes Python.
 
 ```powershell
-# Preserve .env if it already exists.
+git clone https://github.com/Vaibhavmohanty25/MemoryMesh.git
+cd MemoryMesh
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 notepad .env
 ```
 
-Set `NEO4J_PASSWORD` to a local password of at least eight characters. Use letters,
-numbers, hyphens or underscores; avoid `/`, `$`, `#` and spaces to keep Compose
-interpolation and Neo4j authentication straightforward. A generated local password
-may already be present in `.env` when working in the original implementation folder.
-The password is never committed or included in the project archive.
+Set `NEO4J_PASSWORD` in `.env` to at least eight characters. Letters, numbers,
+hyphens, and underscores work well with Compose. Keep `.env` local.
 
 ```powershell
-docker info
 docker compose config --quiet
 docker compose up --build -d --wait
-docker compose ps
-Invoke-RestMethod http://127.0.0.1:8000/health/live
 Invoke-RestMethod http://127.0.0.1:8000/health/ready
 ```
 
-- API documentation: <http://127.0.0.1:8000/docs>
-- Neo4j Browser: <http://127.0.0.1:7474> (user `neo4j`, password from `.env`)
-- Bolt connection: `bolt://127.0.0.1:7687`
+On macOS or Linux, use `cp -n .env.example .env` for the initial copy, edit it with
+your preferred editor, and check readiness with `curl -fsS http://127.0.0.1:8000/health/ready`.
+The Docker Compose commands are the same.
 
-Ports bind to localhost. Compose uses the `neo4j` hostname inside the backend
-container and ignores the host-facing `NEO4J_URI` there. The bundled Compose
-database and username are both `neo4j`.
+| Service | Local address |
+| --- | --- |
+| API and interactive Swagger docs | [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) |
+| Neo4j Browser | [http://127.0.0.1:7474](http://127.0.0.1:7474) · username `neo4j` |
+| Neo4j Bolt | `bolt://127.0.0.1:7687` |
 
-Neo4j data lives in the named `neo4j_data` volume. Normal shutdown and recreation
-preserve it:
+`docker compose down` stops the stack and preserves the named Neo4j data volume.
 
-```powershell
-docker compose down
-docker compose up -d --wait
+## Architecture
+
+```mermaid
+flowchart LR
+    Client[Client or AI agent] --> API[FastAPI routes]
+    API --> Schema[Pydantic schemas]
+    Schema --> Service[Memory service]
+    Service --> Rules[Conflict rules]
+    Service --> Repo[Neo4j repository]
+    Repo --> Graph[(Neo4j)]
 ```
 
-Avoid `docker compose down -v` when you need to retain memories. Changing the
-password in `.env` does not change credentials in an existing database volume;
-change the database password in Neo4j Browser as well.
+FastAPI receives claims and queries. Pydantic validates the request. The memory
+service evaluates disputes with deterministic rules, and the repository executes
+parameterized Cypher queries and transactions. Docker Compose starts the API after
+Neo4j passes its health check.
 
-## Run the backend directly in Python
+```mermaid
+flowchart LR
+    E[Entity] -->|HAS_CLAIM| A[Claim A]
+    E -->|HAS_CLAIM| B[Claim B]
+    A -->|SUPPORTED_BY| S1[Source A]
+    B -->|SUPPORTED_BY| S2[Source B]
+    D[Dispute] -->|INVOLVES| A
+    D -->|INVOLVES| B
+```
 
-Use Python 3.11 or newer (the development checks used Python 3.13). The Docker
-backend uses Python 3.12. Run either this backend or the Compose backend on port
-8000, not both.
+Each claim stores a value, optional context and validity dates, and a server-generated
+recording timestamp. Sources preserve provenance and optional evidence. A saved
+dispute links two stored claims and records why they conflict and when the dispute
+was recorded.
+
+## How it works
+
+1. **Store a claim.** Submit an entity, predicate, value, and source to `POST /api/v1/memories`. Add context and validity dates where known.
+2. **Retrieve relevant claims.** Filter by entity, predicate, context, or `as_of`. The validity window includes `valid_from` and excludes `valid_to`. Timestamps are normalized to UTC, and missing bounds stay open for filtering.
+3. **Preview a candidate.** Submit the same claim structure to `POST /api/v1/conflicts/preview`. MemoryMesh compares it with stored claims for the same entity and predicate and explains each result. Preview is read-only.
+4. **Save a dispute.** If the comparison is `disputed`, store the candidate and submit both claim IDs. Saving the same pair again returns the existing dispute, even if the IDs arrive in reverse order.
+5. **Review the evidence.** Open the dispute by ID to see its reason, both claims, and their source details. Both claims remain available for historical queries.
+
+## Try the demo
+
+From the repository folder with the stack running, use PowerShell:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\demo-phase2.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\demo-phase3.ps1
+```
+
+On macOS or Linux with PowerShell installed, run `pwsh -NoProfile -File ./demo-phase2.ps1`
+and `pwsh -NoProfile -File ./demo-phase3.ps1`.
+
+- **Phase 2** checks separate validity periods, different contexts, and overlapping disagreement. It saves one labeled baseline claim. [Conflict preview walkthrough](PHASE2.md)
+- **Phase 3** previews a disagreement, stores both claims, saves the dispute, retries in reverse order, and reads back both sources. It saves two labeled claims and one dispute. [Saved dispute walkthrough](PHASE3.md)
+
+### Example claim
+
+Paste this into `POST /api/v1/memories` or `POST /api/v1/conflicts/preview` in the Swagger docs:
+
+```json
+{
+  "entity": "Server A",
+  "predicate": "uses_python_version",
+  "value": "3.12",
+  "context": "production",
+  "valid_from": "2026-11-25T00:00:00Z",
+  "source": {
+    "source_id": "server-a-deployment-2026-11-25",
+    "name": "Deployment log",
+    "kind": "log",
+    "evidence": "Server A migrated to Python 3.12."
+  }
+}
+```
+
+For an as-of query, filter by `entity=Server A`, `context=production`, and `as_of=2026-11-26T00:00:00Z`.
+
+## API reference
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/v1/memories` | Append a structured claim and its provenance. |
+| `GET` | `/api/v1/memories` | List claims with exact-match filters, `as_of`, and pagination. |
+| `GET` | `/api/v1/memories/{claim_id}` | Read a claim and its source. |
+| `POST` | `/api/v1/conflicts/preview` | Preview and explain comparisons with a proposed claim. |
+| `POST` | `/api/v1/conflicts/disputes` | Save or retrieve the dispute for a pair of stored claim IDs. |
+| `GET` | `/api/v1/conflicts/disputes/{dispute_id}` | Read a saved dispute and both sources. |
+| `GET` | `/health/live` | Check that the API process is up. |
+| `GET` | `/health/ready` | Check that the API can query Neo4j. |
+
+The preview returns `different_time`, `different_context`, `same_value`,
+`needs_review`, or `disputed` for each comparison. Follow `has_more` with the
+next `offset` to see additional comparisons. Reuse a `source_id` only when its
+metadata matches the stored source. Use a new ID for revised evidence.
+
+The API binds to localhost in Compose and is intended for local development.
+
+## Tech stack
+
+| Technology | Role |
+| --- | --- |
+| Python and Uvicorn | Backend runtime and ASGI server. The Docker image uses Python 3.12. |
+| FastAPI | HTTP routes, OpenAPI schema, and Swagger UI. |
+| Pydantic and Pydantic Settings | Claim and query validation, UTC normalization, and environment configuration. |
+| Neo4j Community and Cypher | Persistent graph relationships linking claims, sources, and disputes. |
+| Docker Compose | Local API and database setup with health checks and a persistent volume. |
+| pytest and Ruff | API and database integration tests, linting, and formatting. |
+
+### Project layout
+
+```text
+backend/
+  api/        HTTP endpoints
+  core/       Conflict rules and domain errors
+  database/   Repository interface and Neo4j implementation
+  models/     Claim, source, query, and dispute schemas
+  services/   Ingestion, retrieval, conflict preview, and dispute recording
+  tests/      Schema, API, and Neo4j integration tests
+```
+
+## Development and tests
+
+Use Python 3.11 or newer. In Windows PowerShell:
 
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-
-# Create/edit .env as described above, then start only the database.
-docker compose up -d --wait neo4j
-
-# Stop the Compose backend if it is already using port 8000.
-docker compose stop backend
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
-```
-
-Using the virtual environment's Python directly avoids PowerShell activation
-policy changes. The backend loads `.env` relative to this project, and environment
-variables override it. `NEO4J_PASSWORD` is required and has no built-in default.
-
-## Ingest and retrieve a claim
-
-In another PowerShell window:
-
-```powershell
-$base = 'http://127.0.0.1:8000'
-$payload = @{
-    entity = 'Server A'
-    predicate = 'uses_python_version'
-    value = '3.12'
-    context = 'production'
-    confidence = 0.95
-    valid_from = '2026-11-25T00:00:00Z'
-    source = @{
-        source_id = 'deployment_log_001'
-        name = 'Server A deployment log'
-        kind = 'log'
-        evidence = 'Server A migrated to Python 3.12 on November 25, 2026.'
-        observed_at = '2026-11-25T00:05:00Z'
-    }
-}
-
-$memory = Invoke-RestMethod -Method Post -Uri "$base/api/v1/memories" `
-    -ContentType 'application/json' -Body ($payload | ConvertTo-Json -Depth 5)
-$memory | ConvertTo-Json -Depth 5
-Invoke-RestMethod "$base/api/v1/memories/$($memory.claim_id)"
-Invoke-RestMethod "$base/api/v1/memories?entity=Server%20A&context=production&limit=50&offset=0"
-Invoke-RestMethod "$base/api/v1/memories?entity=Server%20A&as_of=2026-11-25T00%3A00%3A00Z"
-```
-
-Inspect the same data in Neo4j Browser:
-
-```cypher
-MATCH (e:Entity {name: 'Server A'})-[:HAS_CLAIM]->(c:Claim)
-      -[:SUPPORTED_BY]->(s:Source)
-RETURN e, c, s;
-```
-
-## API and data semantics
-
-| Endpoint | Behavior |
-| --- | --- |
-| `POST /api/v1/memories` | Validate and atomically store a claim plus provenance; 201 with Location |
-| `GET /api/v1/memories/{claim_id}` | Return a claim with its source, or 404 |
-| `GET /api/v1/memories` | List with optional exact entity, predicate, context and as_of filters |
-| `GET /health/live` | Process liveness; no database call |
-| `GET /health/ready` | Database query; 503 if storage is unavailable |
-
-Lists return a JSON array, ordered by `recorded_at` descending and then claim ID
-descending. `limit` defaults to 50 and accepts 1–200; `offset` is nonnegative.
-There is no total-count query in this phase. Offset pagination can shift when
-new claims arrive between requests.
-
-- Required claim fields: `entity`, `predicate`, `value` (nonblank strings), and
-  `source`. Entity and predicate identifiers are limited to 200 characters each
-  to fit database index limits even with Unicode; values allow 2,000 characters.
-  Values are strings in Phase 1, including version numbers.
-- Source requires `source_id`, `name`, and `kind` (`document`, `log`, `user`,
-  `api`, `other`). Optional fields are `uri`, `evidence`, `observed_at`,
-  and `trust_score`. URI is stored as evidence metadata; nothing fetches it.
-- Optional context, confidence, dates and trust scores remain null when unknown.
-  Context is a single exact-match string in Phase 1.
-- `valid_from` and `valid_to` describe real-world validity. Supplied timestamps
-  require `Z` or a timezone offset and are normalized to UTC. An interval is `[valid_from, valid_to)`;
-  `valid_to` must be later than `valid_from` when both are provided.
-- `as_of` only filters explicit bounds. Missing bounds are unbounded for this
-  filter; a match does not prove that an undated fact was true at that instant.
-  Omitting `as_of` returns history as well as currently dated claims.
-- `recorded_at` and UUID `claim_id` are server-generated. `superseded_at` is a
-  reserved nullable field returned as null; clients cannot set it. Full belief
-  history and automatic supersession are later-phase work.
-- Confidence and source trust scores are caller-supplied numbers from 0 to 1.
-  MemoryMesh does not compute or calibrate them in this phase.
-- A source ID can be reused only with identical validated metadata. Changed
-  evidence or metadata returns 409 without writing a claim; use a new source ID
-  for a new source version. Unknown body fields and invalid data return 422.
-- A repeated POST creates another claim. There is no deduplication, idempotency
-  key, automatic overwrite, contradiction resolution, or write/update endpoint.
-- Database errors return a generic 503 without connection details. HTTP routes
-  have no authentication and are intended for local development.
-
-## Tests (PowerShell)
-
-Install `requirements-dev.txt` into a virtual environment as above. Unit/API tests
-run without Docker; their database substitute exists only in the test folder.
-
-```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m ruff check backend
 .\.venv\Scripts\python.exe -m ruff format --check backend
 ```
 
-Real-database tests are skipped unless explicitly enabled. They verify graph
-relationships, temporal query boundaries, source reuse, atomic rollback, query
-parameterization, and retrieval through another database connection. They create
-randomly prefixed fixture records and delete only those fixture records afterward.
-Use a local development database, with schema-creation permission.
+On macOS or Linux, use `python3 -m venv .venv` and `.venv/bin/python` for the
+remaining Python commands. Use the opt-in flag to test against the running Neo4j service:
 
 ```powershell
 docker compose up -d --wait neo4j
@@ -214,23 +198,17 @@ $env:MEMORYMESH_INTEGRATION = '1'
 try {
     .\.venv\Scripts\python.exe -m pytest -q
 } finally {
-    Remove-Item Env:MEMORYMESH_INTEGRATION -ErrorAction SilentlyContinue
+    Remove-Item Env:MEMORYMESH_INTEGRATION
 }
 ```
 
-For a manual volume-persistence check, ingest the sample, save its claim ID, run
-`docker compose down` and `docker compose up -d --wait`, then GET the saved ID.
+To run the API in Python while keeping Neo4j in Docker, stop the Compose backend
+with `docker compose stop backend`, then run
+`.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload` from the project root.
+The local backend reads the host-facing Neo4j settings from `.env`.
 
 ## Troubleshooting
 
-- If `docker info` cannot connect, start Docker Desktop and wait until its Linux
-  engine is ready. Check WSL 2 support if Docker Desktop reports a startup error.
-- For startup failures, use `docker compose logs --tail 100 neo4j backend`.
-- If a port is occupied, stop the other local process or change the published
-  Compose port and use that port in your requests.
-- If Python startup reports a missing or short password, edit `.env` or correct
-  an overriding `NEO4J_PASSWORD` environment variable.
-
-Implementation references: [FastAPI lifespan](https://fastapi.tiangolo.com/advanced/events/),
-[Pydantic settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/),
-[Neo4j transactions](https://neo4j.com/docs/python-manual/current/transactions/).
+- **Neo4j is `unhealthy`.** Check `docker compose logs --tail 100 neo4j backend`. Repeated authentication failures usually mean `.env` and the existing database password differ. Match the password in `.env` to the existing database. The data volume retains its credentials, so changing `.env` alone does not reset them.
+- **Docker is unreachable.** Start Docker Desktop and wait for the Linux engine. Run `docker info` to check the connection.
+- **A port is already in use.** Stop the other local process or change the host port in Compose and use it when making requests.
