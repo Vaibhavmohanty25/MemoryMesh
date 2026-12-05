@@ -2,9 +2,15 @@ from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from backend.core.conflicts import compare_claims
-from backend.core.errors import DisputeNotFound, IneligibleDispute
+from backend.core.errors import DisputeNotFound
 from backend.database.repository import MemoryRepository
-from backend.models.conflict import ClaimComparison, ConflictOutcome, ConflictPreview, Dispute
+from backend.models.conflict import (
+    ClaimComparison,
+    ConflictPreview,
+    Dispute,
+    Resolution,
+    ResolutionCreate,
+)
 from backend.models.memory import Memory, MemoryCreate, MemoryQuery
 
 
@@ -43,29 +49,20 @@ class MemoryService:
 
     def record_dispute(self, claim_ids: tuple[UUID, UUID]) -> Dispute:
         first_id, second_id = sorted(claim_ids)
-        first = self.repository.get(first_id)
-        second = self.repository.get(second_id)
-        if first is None or second is None:
-            raise DisputeNotFound("One or both claims were not found")
-        if (first.entity, first.predicate) != (second.entity, second.predicate):
-            raise IneligibleDispute("Claims must have the same entity and predicate")
-        outcome, reason = compare_claims(first, second)
-        if outcome != ConflictOutcome.DISPUTED:
-            raise IneligibleDispute(f"{outcome.value}: {reason}")
-
-        dispute = Dispute(
-            dispute_id=uuid5(NAMESPACE_URL, f"urn:memorymesh:dispute:{first_id}:{second_id}"),
-            reason=reason,
-            recorded_at=datetime.now(UTC),
-            claims=(first, second),
-        )
-        saved = self.repository.save_dispute(dispute)
-        if saved is None:
-            raise DisputeNotFound("One or both claims were not found")
-        return saved
+        dispute_id = uuid5(NAMESPACE_URL, f"urn:memorymesh:dispute:{first_id}:{second_id}")
+        return self.repository.save_dispute(dispute_id, (first_id, second_id), datetime.now(UTC))
 
     def get_dispute(self, dispute_id: UUID) -> Dispute:
         dispute = self.repository.get_dispute(dispute_id)
         if dispute is None:
             raise DisputeNotFound("Dispute not found")
         return dispute
+
+    def resolve_dispute(self, dispute_id: UUID, decision: ResolutionCreate) -> Resolution:
+        return self.repository.resolve_dispute(dispute_id, decision, datetime.now(UTC))
+
+    def get_resolution(self, dispute_id: UUID) -> Resolution:
+        resolution = self.repository.get_resolution(dispute_id)
+        if resolution is None:
+            raise DisputeNotFound("Resolution not found")
+        return resolution

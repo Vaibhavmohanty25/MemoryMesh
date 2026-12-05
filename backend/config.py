@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     neo4j_username: str = "neo4j"
     neo4j_password: SecretStr = Field(min_length=8)
     neo4j_database: str = "neo4j"
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "openai/gpt-oss-20b"
 
     @field_validator("neo4j_uri")
     @classmethod

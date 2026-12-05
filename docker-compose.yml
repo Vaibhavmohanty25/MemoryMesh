@@ -27,11 +27,16 @@ services:
       NEO4J_USERNAME: neo4j
       NEO4J_PASSWORD: "${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}"
       NEO4J_DATABASE: neo4j
+      FASTEMBED_CACHE_PATH: /home/appuser/embedding-cache
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      GROQ_MODEL: "${GROQ_MODEL:-openai/gpt-oss-20b}"
     depends_on:
       neo4j:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${MEMORYMESH_API_PORT:-8000}:8000"
+    volumes:
+      - embedding_cache:/home/appuser/embedding-cache
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)"]
       interval: 10s
@@ -41,3 +46,4 @@ services:
 
 volumes:
   neo4j_data:
+  embedding_cache:

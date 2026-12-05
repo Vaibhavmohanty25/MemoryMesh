@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import model_validator
 
-from backend.models.memory import Memory, MemoryCreate, Schema, UtcDatetime
+from backend.models.memory import Memory, MemoryCreate, Schema, Text, UtcDatetime
 
 
 class ConflictOutcome(StrEnum):
@@ -43,3 +43,20 @@ class Dispute(Schema):
     reason: str
     recorded_at: UtcDatetime
     claims: tuple[Memory, Memory]
+
+
+class ResolutionCreate(Schema):
+    winner_claim_id: UUID
+    effective_at: UtcDatetime
+    reason: Text
+
+
+class Resolution(ResolutionCreate):
+    dispute_id: UUID
+    superseded_claim_id: UUID
+    previous_valid_to: UtcDatetime | None = None
+    recorded_at: UtcDatetime
+
+
+class DisputeSummary(Dispute):
+    resolution: Resolution | None = None

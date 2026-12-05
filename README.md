@@ -19,10 +19,9 @@ applies, where it applies, and who reported it** before it can use either answer
 | Two sources report different production versions for overlapping dates. | Explains the disagreement and lets you save a dispute that links both claims and their evidence. |
 | A report omits its context. | Preserves the missing context and flags the comparison for review when it cannot rule out a disagreement. |
 
-**Current status:** Phase 3. The backend supports structured claim ingestion,
-historical filtering, conflict previews, and saved disputes. The roadmap includes
-dispute resolution, temporal supersession, natural-language ingestion, semantic search,
-dependency tracking, and a dashboard.
+**Current status:** Phase 8. The local dashboard brings memory history, the claim
+graph, dispute decisions, and the text playground together. The project includes a
+repeatable evaluation suite and a walkthrough for the live hackathon demo.
 
 ## Quick start
 
@@ -51,6 +50,7 @@ The Docker Compose commands are the same.
 
 | Service | Local address |
 | --- | --- |
+| MemoryMesh dashboard | [http://127.0.0.1:8000/dashboard/](http://127.0.0.1:8000/dashboard/) |
 | API and interactive Swagger docs | [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) |
 | Neo4j Browser | [http://127.0.0.1:7474](http://127.0.0.1:7474) · username `neo4j` |
 | Neo4j Bolt | `bolt://127.0.0.1:7687` |
@@ -82,6 +82,8 @@ flowchart LR
     B -->|SUPPORTED_BY| S2[Source B]
     D[Dispute] -->|INVOLVES| A
     D -->|INVOLVES| B
+    D -->|RESOLVED_BY| R[Resolution]
+    P[Dependent claim] -->|DEPENDS_ON| A
 ```
 
 Each claim stores a value, optional context and validity dates, and a server-generated
@@ -96,6 +98,8 @@ was recorded.
 3. **Preview a candidate.** Submit the same claim structure to `POST /api/v1/conflicts/preview`. MemoryMesh compares it with stored claims for the same entity and predicate and explains each result. Preview is read-only.
 4. **Save a dispute.** If the comparison is `disputed`, store the candidate and submit both claim IDs. Saving the same pair again returns the existing dispute, even if the IDs arrive in reverse order.
 5. **Review the evidence.** Open the dispute by ID to see its reason, both claims, and their source details. Both claims remain available for historical queries.
+6. **Resolve a temporal disagreement.** Choose the claim that starts at the effective date. The older claim ends at that boundary. The audit records the reason, the original end date, and when the decision was made.
+7. **Review dependent claims.** Follow the impact of a supersession through direct and indirect dependencies. Each flag includes a path to the changed claim and its resolution.
 
 ## Try the demo
 
@@ -104,6 +108,9 @@ From the repository folder with the stack running, use PowerShell:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\demo-phase2.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\demo-phase3.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\demo-phase4.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\demo-phase5.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\demo-phase6.ps1
 ```
 
 On macOS or Linux with PowerShell installed, run `pwsh -NoProfile -File ./demo-phase2.ps1`
@@ -111,6 +118,17 @@ and `pwsh -NoProfile -File ./demo-phase3.ps1`.
 
 - **Phase 2** checks separate validity periods, different contexts, and overlapping disagreement. It saves one labeled baseline claim. [Conflict preview walkthrough](PHASE2.md)
 - **Phase 3** previews a disagreement, stores both claims, saves the dispute, retries in reverse order, and reads back both sources. It saves two labeled claims and one dispute. [Saved dispute walkthrough](PHASE3.md)
+- **Phase 4** resolves a migration dispute and checks historical retrieval on either side of it. [Temporal resolution walkthrough](PHASE4.md)
+- **Phase 5** extracts drafts from a migration note and answers dated questions with evidence. [Text and semantic search walkthrough](PHASE5.md)
+- **Phase 6** flags an API and dashboard compatibility claim for review after a Python migration. [Dependency impact walkthrough](PHASE6.md)
+- **Phase 7** demonstrates the same workflows in the browser with a timeline, graph, and cited answers. [Dashboard walkthrough](PHASE7.md)
+- **Phase 8** checks the live stack and prepares the judge walkthrough. [Evaluation and demo guide](PHASE8.md)
+
+Run the full acceptance suite against the running Docker stack:
+
+```powershell
+py -3 -m evaluation --json reports/evaluation.json --markdown reports/evaluation.md
+```
 
 ### Example claim
 
@@ -139,11 +157,19 @@ For an as-of query, filter by `entity=Server A`, `context=production`, and `as_o
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `POST` | `/api/v1/memories` | Append a structured claim and its provenance. |
+| `POST` | `/api/v1/memories/extract` | Preview claim drafts from a note. |
+| `POST` | `/api/v1/memories/ask` | Rank relevant claims and answer with source evidence. |
 | `GET` | `/api/v1/memories` | List claims with exact-match filters, `as_of`, and pagination. |
 | `GET` | `/api/v1/memories/{claim_id}` | Read a claim and its source. |
 | `POST` | `/api/v1/conflicts/preview` | Preview and explain comparisons with a proposed claim. |
 | `POST` | `/api/v1/conflicts/disputes` | Save or retrieve the dispute for a pair of stored claim IDs. |
+| `GET` | `/api/v1/conflicts/disputes` | List recent disputes and their recorded resolutions. |
 | `GET` | `/api/v1/conflicts/disputes/{dispute_id}` | Read a saved dispute and both sources. |
+| `PUT` | `/api/v1/conflicts/disputes/{dispute_id}/resolution` | Record an explicit handoff at the winning claim's start date. |
+| `GET` | `/api/v1/conflicts/disputes/{dispute_id}/resolution` | Read a resolution and its audit details. |
+| `PUT` | `/api/v1/memories/{claim_id}/dependencies/{required_claim_id}` | Link two claims with a reason. |
+| `GET` | `/api/v1/memories/{claim_id}/dependencies` | Inspect dependencies and upstream changes that need review. |
+| `GET` | `/api/v1/conflicts/disputes/{dispute_id}/impact` | List affected claims and their paths after resolution. |
 | `GET` | `/health/live` | Check that the API process is up. |
 | `GET` | `/health/ready` | Check that the API can query Neo4j. |
 
@@ -162,6 +188,8 @@ The API binds to localhost in Compose and is intended for local development.
 | FastAPI | HTTP routes, OpenAPI schema, and Swagger UI. |
 | Pydantic and Pydantic Settings | Claim and query validation, UTC normalization, and environment configuration. |
 | Neo4j Community and Cypher | Persistent graph relationships linking claims, sources, and disputes. |
+| FastEmbed and Groq | Local English embeddings and optional hosted extraction from broader prose. |
+| React, TypeScript, Vite, and Cytoscape.js | Local dashboard, production bundle, and interactive claim graph. |
 | Docker Compose | Local API and database setup with health checks and a persistent volume. |
 | pytest and Ruff | API and database integration tests, linting, and formatting. |
 
@@ -175,6 +203,7 @@ backend/
   models/     Claim, source, query, and dispute schemas
   services/   Ingestion, retrieval, conflict preview, and dispute recording
   tests/      Schema, API, and Neo4j integration tests
+evaluation/   HTTP acceptance scenarios and report generation
 ```
 
 ## Development and tests
@@ -211,4 +240,4 @@ The local backend reads the host-facing Neo4j settings from `.env`.
 
 - **Neo4j is `unhealthy`.** Check `docker compose logs --tail 100 neo4j backend`. Repeated authentication failures usually mean `.env` and the existing database password differ. Match the password in `.env` to the existing database. The data volume retains its credentials, so changing `.env` alone does not reset them.
 - **Docker is unreachable.** Start Docker Desktop and wait for the Linux engine. Run `docker info` to check the connection.
-- **A port is already in use.** Stop the other local process or change the host port in Compose and use it when making requests.
+- **Port 8000 is already in use.** Set `MEMORYMESH_API_PORT=8010` in `.env` and rerun Compose. Use the same port in the dashboard URL and pass `--base-url http://127.0.0.1:8010` to the evaluation.

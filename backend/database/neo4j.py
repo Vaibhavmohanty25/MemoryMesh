@@ -1,22 +1,55 @@
 """Parameterized Cypher with atomic claim/provenance writes."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
+from datetime import datetime
 from uuid import UUID
 
 from neo4j import GraphDatabase
 from neo4j.exceptions import DriverError, Neo4jError
 
 from backend.config import Settings
-from backend.core.errors import SourceConflict, StorageUnavailable
-from backend.models.conflict import Dispute
+from backend.core.conflicts import compare_claims, superseded_claim
+from backend.core.errors import (
+    DisputeNotFound,
+    IneligibleDispute,
+    SourceConflict,
+    StorageUnavailable,
+)
+from backend.database.dependencies import Neo4jDependencies
+from backend.database.neo4j_values import native_properties
+from backend.models.conflict import (
+    ConflictOutcome,
+    Dispute,
+    DisputeSummary,
+    Resolution,
+    ResolutionCreate,
+)
 from backend.models.memory import Memory, MemoryQuery, Source
 
+DISPUTE_CLAIMS = """
+    MATCH (d:Dispute {dispute_id: $id})-[:INVOLVES {slot: 1}]->(a:Claim)
+          -[:SUPPORTED_BY]->(sa:Source)
+    MATCH (d)-[:INVOLVES {slot: 2}]->(b:Claim)-[:SUPPORTED_BY]->(sb:Source)
+    RETURN d, a, b, sa, sb
+"""
+READ_RESOLUTION = """
+    MATCH (:Dispute {dispute_id: $id})-[:RESOLVED_BY]->(r:Resolution) RETURN r
+"""
+READ_CLAIM_PAIR = """
+    MATCH (a:Claim {claim_id: $first})-[:SUPPORTED_BY]->(sa:Source)
+    MATCH (b:Claim {claim_id: $second})-[:SUPPORTED_BY]->(sb:Source)
+"""
 
-def native_properties(node) -> dict:
-    return {
-        key: value.to_native() if hasattr(value, "to_native") else value
-        for key, value in dict(node).items()
-    }
+
+def lock_claims(tx, claim_ids: list[str]) -> None:
+    # A temporary property write holds a Neo4j write lock until the transaction ends.
+    tx.run(
+        "MATCH (c:Claim) WHERE c.claim_id IN $ids WITH c ORDER BY c.claim_id "
+        "SET c._resolution_lock = true REMOVE c._resolution_lock",
+        ids=claim_ids,
+    ).consume()
 
 
 def read_memory(record) -> Memory:
@@ -35,9 +68,14 @@ def read_dispute(record) -> Dispute | None:
     )
 
 
+def read_resolution(record) -> Resolution | None:
+    return Resolution(**native_properties(record["r"])) if record else None
+
+
 class Neo4jRepository:
     def __init__(self, settings: Settings):
         self.database = settings.neo4j_database
+        self.dependencies = Neo4jDependencies(self.session)
         self.driver = GraphDatabase.driver(
             settings.neo4j_uri,
             auth=(settings.neo4j_username, settings.neo4j_password.get_secret_value()),
@@ -62,6 +100,8 @@ class Neo4jRepository:
                 ("Claim", "claim_id"),
                 ("Source", "source_id"),
                 ("Dispute", "dispute_id"),
+                ("Resolution", "dispute_id"),
+                ("DependencyTopology", "name"),
             ]:
                 session.run(
                     f"CREATE CONSTRAINT {label.lower()}_{field}_unique IF NOT EXISTS "
@@ -69,6 +109,10 @@ class Neo4jRepository:
                 ).consume()
             session.run(
                 "CREATE INDEX claim_lookup IF NOT EXISTS FOR (c:Claim) ON (c.entity, c.predicate)"
+            ).consume()
+            session.run(
+                "CREATE INDEX resolution_superseded_lookup IF NOT EXISTS "
+                "FOR (r:Resolution) ON (r.superseded_claim_id)"
             ).consume()
 
     def close(self) -> None:
@@ -117,7 +161,7 @@ class Neo4jRepository:
             return read_memory(record) if record else None
 
     def list(self, query: MemoryQuery) -> list[Memory]:
-        # No filter means history is returned; as_of applies only caller-supplied bounds.
+        # Without a date filter, return history; as_of uses the current validity bounds.
         cypher = """
             MATCH (c:Claim)-[:SUPPORTED_BY]->(s:Source)
             WHERE ($entity IS NULL OR c.entity = $entity)
@@ -134,38 +178,144 @@ class Neo4jRepository:
                 lambda tx: [read_memory(record) for record in tx.run(cypher, **query.parameters())]
             )
 
-    def save_dispute(self, dispute: Dispute) -> Dispute | None:
-        cypher = """
-            MATCH (a:Claim {claim_id: $first})-[:SUPPORTED_BY]->(sa:Source)
-            MATCH (b:Claim {claim_id: $second})-[:SUPPORTED_BY]->(sb:Source)
+    def save_dispute(
+        self, dispute_id: UUID, claim_ids: tuple[UUID, UUID], recorded_at: datetime
+    ) -> Dispute:
+        first_id, second_id = map(str, claim_ids)
+        key = str(dispute_id)
+        cypher = (
+            READ_CLAIM_PAIR
+            + """
             MERGE (d:Dispute {dispute_id: $id})
             ON CREATE SET d.recorded_at = $recorded_at, d.reason = $reason
             MERGE (d)-[:INVOLVES {slot: 1}]->(a)
             MERGE (d)-[:INVOLVES {slot: 2}]->(b)
             RETURN d, a, b, sa, sb
         """
+        )
+
+        def write(tx):
+            lock_claims(tx, [first_id, second_id])
+            existing = read_dispute(tx.run(DISPUTE_CLAIMS, id=key).single())
+            if existing is not None:
+                return existing
+            pair = tx.run(
+                READ_CLAIM_PAIR + " RETURN a, b, sa, sb", first=first_id, second=second_id
+            ).single()
+            if pair is None:
+                raise DisputeNotFound("One or both claims were not found")
+            first = read_memory({"c": pair["a"], "s": pair["sa"]})
+            second = read_memory({"c": pair["b"], "s": pair["sb"]})
+            if (first.entity, first.predicate) != (second.entity, second.predicate):
+                raise IneligibleDispute("Claims must have the same entity and predicate")
+            outcome, reason = compare_claims(first, second)
+            if outcome != ConflictOutcome.DISPUTED:
+                raise IneligibleDispute(f"{outcome.value}: {reason}")
+            record = tx.run(
+                cypher,
+                id=key,
+                first=first_id,
+                second=second_id,
+                recorded_at=recorded_at,
+                reason=reason,
+            ).single(strict=True)
+            return read_dispute(record)
+
         with self.session() as session:
-            return session.execute_write(
-                lambda tx: read_dispute(
-                    tx.run(
-                        cypher,
-                        id=str(dispute.dispute_id),
-                        first=str(dispute.claims[0].claim_id),
-                        second=str(dispute.claims[1].claim_id),
-                        recorded_at=dispute.recorded_at,
-                        reason=dispute.reason,
-                    ).single()
-                )
-            )
+            return session.execute_write(write)
 
     def get_dispute(self, dispute_id: UUID) -> Dispute | None:
-        cypher = """
-            MATCH (d:Dispute {dispute_id: $id})-[:INVOLVES {slot: 1}]->(a:Claim)
-                  -[:SUPPORTED_BY]->(sa:Source)
-            MATCH (d)-[:INVOLVES {slot: 2}]->(b:Claim)-[:SUPPORTED_BY]->(sb:Source)
-            RETURN d, a, b, sa, sb
-        """
         with self.session() as session:
             return session.execute_read(
-                lambda tx: read_dispute(tx.run(cypher, id=str(dispute_id)).single())
+                lambda tx: read_dispute(tx.run(DISPUTE_CLAIMS, id=str(dispute_id)).single())
             )
+
+    def get_resolution(self, dispute_id: UUID) -> Resolution | None:
+        with self.session() as session:
+            return session.execute_read(
+                lambda tx: read_resolution(tx.run(READ_RESOLUTION, id=str(dispute_id)).single())
+            )
+
+    def list_disputes(self, entity: str | None, limit: int, offset: int) -> list[DisputeSummary]:
+        query = """
+            MATCH (d:Dispute)
+            WHERE $entity IS NULL OR EXISTS {
+                MATCH (d)-[:INVOLVES]->(:Claim {entity: $entity})
+            }
+            WITH d ORDER BY d.recorded_at DESC, d.dispute_id DESC SKIP $offset LIMIT $limit
+            MATCH (d)-[:INVOLVES {slot: 1}]->(a:Claim)-[:SUPPORTED_BY]->(sa:Source)
+            MATCH (d)-[:INVOLVES {slot: 2}]->(b:Claim)-[:SUPPORTED_BY]->(sb:Source)
+            OPTIONAL MATCH (d)-[:RESOLVED_BY]->(r:Resolution)
+            RETURN d, a, b, sa, sb, r ORDER BY d.recorded_at DESC, d.dispute_id DESC
+        """
+
+        def read(tx):
+            return [
+                DisputeSummary(
+                    **read_dispute(row).model_dump(),
+                    resolution=Resolution(**native_properties(row["r"])) if row["r"] else None,
+                )
+                for row in tx.run(query, entity=entity, limit=limit, offset=offset)
+            ]
+
+        with self.session() as session:
+            return session.execute_read(read)
+
+    def resolve_dispute(
+        self, dispute_id: UUID, decision: ResolutionCreate, recorded_at: datetime
+    ) -> Resolution:
+        key = str(dispute_id)
+
+        def write(tx):
+            # Neo4j holds these property write locks until the transaction ends.
+            # Lock claims in ID order to serialize writes across overlapping disputes.
+            lock = tx.run(
+                "MATCH (d:Dispute {dispute_id: $id}) "
+                "SET d._resolution_lock = true REMOVE d._resolution_lock RETURN d.dispute_id",
+                id=key,
+            ).single()
+            if lock is None:
+                raise DisputeNotFound("Dispute not found")
+
+            previous = read_resolution(tx.run(READ_RESOLUTION, id=key).single())
+            if previous is not None:
+                if (
+                    previous.model_dump(include=set(ResolutionCreate.model_fields))
+                    == decision.model_dump()
+                ):
+                    return previous
+                raise IneligibleDispute("This dispute already has a different resolution")
+
+            claims = tx.run(
+                "MATCH (:Dispute {dispute_id: $id})-[:INVOLVES]->(c:Claim) RETURN c.claim_id AS id",
+                id=key,
+            ).value("id")
+            lock_claims(tx, claims)
+            dispute = read_dispute(tx.run(DISPUTE_CLAIMS, id=key).single())
+            if dispute is None:
+                raise DisputeNotFound("One or both dispute claims were not found")
+            loser = superseded_claim(dispute, decision)
+            result = Resolution(
+                **decision.model_dump(),
+                dispute_id=dispute_id,
+                superseded_claim_id=loser.claim_id,
+                previous_valid_to=loser.valid_to,
+                recorded_at=recorded_at,
+            )
+            fields = result.model_dump()
+            for name in ("dispute_id", "winner_claim_id", "superseded_claim_id"):
+                fields[name] = str(fields[name])
+            tx.run(
+                "MATCH (d:Dispute {dispute_id: $id})-[:INVOLVES]->(c:Claim {claim_id: $loser}) "
+                "SET c.valid_to = $effective, c.superseded_at = $recorded "
+                "CREATE (d)-[:RESOLVED_BY]->(r:Resolution) SET r = $fields RETURN r",
+                id=key,
+                loser=str(loser.claim_id),
+                effective=decision.effective_at,
+                recorded=recorded_at,
+                fields=fields,
+            ).single(strict=True)
+            return result
+
+        with self.session() as session:
+            return session.execute_write(write)

@@ -36,6 +36,6 @@ returns 404. Different entities, predicates, contexts, disjoint periods, equal
 values, and comparisons needing context review return 409. Supplying the same
 claim ID twice returns 422.
 
-The saved dispute records a disagreement. Both claims retain their validity dates
-and source evidence. Choosing a winning claim and superseding history are separate
-steps for a later phase.
+The saved dispute records a disagreement and leaves both claims as they were.
+To record a decision that changes the validity timeline, follow the
+[Phase 4 resolution workflow](PHASE4.md).
